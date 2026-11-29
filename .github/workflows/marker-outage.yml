@@ -1,0 +1,88 @@
+name: Marker outage probe
+on:
+  push:
+    branches: [codex/host-outage-probe]
+permissions:
+  pull-requests: read
+  statuses: write
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 17
+    steps:
+      - name: Check marker freshness
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import time
+          from datetime import datetime, timezone
+          from urllib.request import Request, urlopen
+
+          root = "https://api.github.com/repos/mtjoefat-ai/marker-check-rehearsal"
+          sha = "9da2370bf225d46a7a6410b61798934c28e68fe1"
+          context = "marker-hosted-liveness"
+          started = time.time()
+          threshold = 45
+          phase = "initial"
+          last = None
+
+          def api(path, body=None):
+              req = Request(root + path, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "Cache-Control": "no-cache",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }, data=None if body is None else json.dumps(body).encode())
+              with urlopen(req, timeout=10) as response:
+                  return json.load(response)
+
+          def post(ok, message):
+              global last
+              state = "success" if ok else "failure"
+              if last != (state, message):
+                  result = api("/statuses/" + sha, {"context": context, "state": state, "description": message})
+                  print(result["created_at"], state, message, "id", result["id"], flush=True)
+                  last = (state, message)
+
+          def status_time(status):
+              return datetime.fromisoformat(status["created_at"].replace("Z", "+00:00")).timestamp()
+
+          print("GitHub-hosted runner", os.environ.get("RUNNER_OS"), "expiry", threshold, "seconds", flush=True)
+          while time.time() - started < 900:
+              try:
+                  pr = api("/pulls/1")
+                  if pr["state"] != "open" or pr["head"]["sha"] != sha or pr["base"]["ref"] != "main":
+                      post(False, "Test target changed")
+                      break
+                  statuses = {v["context"]: v for v in reversed(api("/commits/" + sha + "/statuses?per_page=100"))}
+                  pulse = statuses.get("marker-pulse", {})
+                  match = re.fullmatch(r"Test pulse (\d+)", pulse.get("description") or "")
+                  ok = (pulse.get("creator", {}).get("login") == "mtjoefat-ai"
+                        and pulse.get("state") == "success" and bool(match)
+                        and 0 <= time.time() - status_time(pulse) < threshold
+                        and -2 <= time.time() - int(match.group(1)) < threshold)
+                  if ok and phase == "initial":
+                      phase = "healthy"
+                  elif not ok and phase == "healthy":
+                      phase = "expired"
+                  elif ok and phase == "expired":
+                      phase = "recovered"
+                  post(ok, "Test pulse current" if ok else "Test pulse expired")
+                  done = statuses.get("marker-probe-finished", {})
+                  if (phase == "recovered" and ok and done.get("state") == "success"
+                          and done.get("creator", {}).get("login") == "mtjoefat-ai"
+                          and done.get("description") == "Completed test " + os.environ["GITHUB_RUN_ID"]
+                          and status_time(done) >= int(started)):
+                      print("Recovery verified and test ended", flush=True)
+                      break
+              except Exception as exc:
+                  print(type(exc).__name__, flush=True)
+                  post(False, "Test input unavailable")
+              time.sleep(4)
+          else:
+              post(False, "Test session expired")
+              raise SystemExit("Time limit reached")
